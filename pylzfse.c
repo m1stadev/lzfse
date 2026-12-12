@@ -26,8 +26,38 @@
 #define PY_SSIZE_T_CLEAN
 #include <lzfse.h>
 #include <Python.h>
+#include <stdint.h>
+#include <string.h>
 
 static PyObject *LzfseError;
+
+/* A decompressor must not trust the 32-bit uncompressed size stored in the
+ * stream header: a few dozen bytes can claim several gigabytes and make the
+ * binding allocate that much before the first block has been looked at.
+ * Bound the claimed size by the size of the compressed input instead.
+ *
+ * LZFSE itself has no ratio limit, because a block header may describe up to
+ * 2^20 matches of up to 2359 bytes each while its payload stream decodes zero
+ * bits per symbol (a single-symbol FSE table gives total_bits == 0). The ratio
+ * is therefore a policy choice: the reference encoder, which caps a single
+ * match at 100 * LZFSE_ENCODE_MAX_M_VALUE bytes, tops out at roughly 1700:1 on
+ * a run of identical bytes, the most compressible input it can produce.
+ * 4096:1 leaves headroom for that and for other producers, while keeping the
+ * allocation proportional to the input. The absolute ceiling keeps a large
+ * input from turning into an unbounded single allocation. */
+#define LZFSE_MAX_EXPANSION_RATIO 4096
+#define LZFSE_MAX_DECODE_OUTLEN ((size_t)1 << 30)
+/* The decode header holds the block magic and the 32-bit output size, so an
+ * input shorter than 8 bytes cannot carry a valid header. */
+#define LZFSE_DECODE_HEADER_SIZE 8
+
+static size_t
+decode_max_outlen(const size_t inlen)
+{
+    if (inlen > LZFSE_MAX_DECODE_OUTLEN / LZFSE_MAX_EXPANSION_RATIO)
+        return LZFSE_MAX_DECODE_OUTLEN;
+    return inlen * LZFSE_MAX_EXPANSION_RATIO;
+}
 
 static PyObject*
 lzfse_op(PyObject* self,
@@ -47,15 +77,32 @@ lzfse_op(PyObject* self,
     void *aux;
     Py_ssize_t inlen;
     size_t outlen;
+    size_t max_outlen = (size_t)-1;
     size_t op_output_len;
 
     if (!PyArg_ParseTuple(args, "s#", &in, &inlen))
         return NULL;
 
+    if (op == lzfse_decode_buffer) {
+        if ((size_t)inlen < LZFSE_DECODE_HEADER_SIZE) {
+            PyErr_SetString(LzfseError, "decompress: input is too short");
+            return NULL;
+        }
+        max_outlen = decode_max_outlen((size_t)inlen);
+    }
+
     outlen = get_outlen((size_t)inlen, (const uint8_t *)in);
     //if (op == lzfse_decode_buffer)
     //    outlen *= 4;
  
+    if (op == lzfse_decode_buffer && outlen > max_outlen) {
+        PyErr_Format(LzfseError,
+                     "decompress: stream claims %zu bytes, limit is %zu for a "
+                     "%zu byte input",
+                     outlen, max_outlen, (size_t)inlen);
+        return NULL;
+    }
+
     out = (char *)malloc(outlen + 1);
     if (!out)
         return PyErr_NoMemory();
@@ -77,6 +124,15 @@ lzfse_op(PyObject* self,
             if (op_output_len == 0) // output was zero, something went wrong!
                 break;
             if (op_output_len == outlen) { // Dest buffer too small. Double it
+                if (outlen > max_outlen / 2) {
+                    free(out);
+                    free(aux);
+                    PyErr_Format(LzfseError,
+                                 "decompress: output exceeds the %zu byte "
+                                 "limit for a %zu byte input",
+                                 max_outlen, (size_t)inlen);
+                    return NULL;
+                }
                 outlen *= 2;
                 out_realloc = (char *)realloc(out, outlen);
                 if (!out_realloc) {
@@ -137,8 +193,11 @@ PyDoc_STRVAR(compress_doc,
 static size_t
 get_decode_outlen(const size_t inlen, const uint8_t *buffer)
 {
-    // read uncompressed size from buffer, remove upper bits as size_t could be 8
-    return (*(size_t*)(buffer + 4) ) & 0xFFFFFFFF;
+    if (inlen < LZFSE_DECODE_HEADER_SIZE)
+        return 0;
+    uint32_t outlen;
+    memcpy(&outlen, buffer + 4, sizeof(outlen));
+    return outlen;
 }
 
 static PyObject*
